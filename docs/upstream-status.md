@@ -6,7 +6,7 @@ split between upstream-shaped work and device-specific secure-world glue.
 - **Pinned baselines:**
   - `OP-TEE/optee_os` `master`: `b124438b52056f3e7af5dcf3e5e835e20d07765b`
   - `BayLibre/android_hardware_baylibre_optee_keymint` `android-16`: `3b71f699f764b1e59086e61a38168b140c20542b`
-- **Patch author / Signed-off-by:** `sysretq0 <sysretq0@proton.me>`
+- **Patch author / Signed-off-by:** `Diky Vinus <dikyvinus@gmail.com>`
 - **Automated gate:** `./scripts/verify_patches.sh` (clean `git apply` on
   pinned baselines, series/orphan check)
 

@@ -1,6 +1,6 @@
-From 51d587da71832a40828dddb0d22454c094040d65 Mon Sep 17 00:00:00 2001
-From: sysretq0 <sysretq0@proton.me>
-Date: Sat, 26 Dec 2026 15:21:31 +0000
+From 4455f2cc64fba8d8750bcc6e00b2734e5a288b35 Mon Sep 17 00:00:00 2001
+From: Diky Vinus <dikyvinus@gmail.com>
+Date: Sat, 26 Dec 2026 15:40:04 +0000
 Subject: [PATCH 3/3] keymaster: ta: wire boot/vendor patchlevels and full
  RootOfTrust
 
@@ -17,7 +17,7 @@ KM_SET_BOOT_PARAMS instead of stubbing them:
 - Attestation RootOfTrust and authorization list serialization consume
   the stored verified boot parameters.
 
-Signed-off-by: sysretq0 <sysretq0@proton.me>
+Signed-off-by: Diky Vinus <dikyvinus@gmail.com>
 ---
  keymaster/ta/include/keystore_ta.h |   6 -
  keymaster/ta/include/parameters.h  |  21 ++++

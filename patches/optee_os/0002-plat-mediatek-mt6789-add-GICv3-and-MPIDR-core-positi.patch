@@ -1,6 +1,6 @@
-From 216f8517e3ffaa02ed1215f0dca85ebac25a1944 Mon Sep 17 00:00:00 2001
-From: sysretq0 <sysretq0@proton.me>
-Date: Sat, 26 Dec 2026 15:21:31 +0000
+From 41c5e6b288ed1de732296e8d2c984e75c7feb7f2 Mon Sep 17 00:00:00 2001
+From: Diky Vinus <dikyvinus@gmail.com>
+Date: Sat, 26 Dec 2026 15:40:04 +0000
 Subject: [PATCH 2/2] plat-mediatek: mt6789: add GICv3 and MPIDR core position
  support
 
@@ -12,7 +12,7 @@ controller through gic_init_v3().
 Core position is encoded in MPIDR_EL1 bits [15:8] on this SoC, so
 implement get_core_pos_mpidr() by extracting Aff1.
 
-Signed-off-by: sysretq0 <sysretq0@proton.me>
+Signed-off-by: Diky Vinus <dikyvinus@gmail.com>
 ---
  core/arch/arm/plat-mediatek/main.c | 16 ++++++++++++++++
  1 file changed, 16 insertions(+)

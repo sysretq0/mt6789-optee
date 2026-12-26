@@ -1,6 +1,6 @@
-From 176cbae86f98e60910958fc8d5139f4908f57f10 Mon Sep 17 00:00:00 2001
-From: sysretq0 <sysretq0@proton.me>
-Date: Sat, 26 Dec 2026 15:21:31 +0000
+From 3d448fc4235e855a5f91d7bcc7580109535b7c70 Mon Sep 17 00:00:00 2001
+From: Diky Vinus <dikyvinus@gmail.com>
+Date: Sat, 26 Dec 2026 15:40:04 +0000
 Subject: [PATCH 2/3] keymaster: ta: add CFG_EMBEDDED_KEYBOX and
  KM_SELF_SIGN_CERT
 
@@ -19,7 +19,7 @@ While at it, return TEE_ERROR_OUT_OF_MEMORY instead of a Keymaster
 error code from TA_read_attest_cert() when the certificate allocation
 fails.
 
-Signed-off-by: sysretq0 <sysretq0@proton.me>
+Signed-off-by: Diky Vinus <dikyvinus@gmail.com>
 ---
  keymaster/ta/Makefile                |   6 +-
  keymaster/ta/attestation.c           | 137 ++++++++++++++++++++++++++-
