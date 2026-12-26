@@ -1,0 +1,50 @@
+From a9e4ff507493ceaf7a075ba200486bfb06606332 Mon Sep 17 00:00:00 2001
+From: Diky Vinus <dikyvinus@gmail.com>
+Date: Sat, 26 Dec 2026 15:57:38 +0000
+Subject: [PATCH 2/2] plat-mediatek: mt6789: add GICv3 support
+
+Initialise the GICv3 distributor and redistributors on MT6789. Map the
+distributor and the redistributor block for all cores and call
+gic_init_per_cpu() from boot_secondary_init_intc() so secondary cores
+set up their own redistributor interface.
+
+Signed-off-by: Diky Vinus <dikyvinus@gmail.com>
+---
+ core/arch/arm/plat-mediatek/main.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/core/arch/arm/plat-mediatek/main.c b/core/arch/arm/plat-mediatek/main.c
+index 4d84e32..25443db 100644
+--- a/core/arch/arm/plat-mediatek/main.c
++++ b/core/arch/arm/plat-mediatek/main.c
+@@ -22,6 +22,22 @@ static struct serial8250_uart_data console_data;
+ register_ddr(CFG_DRAM_BASE, CFG_DRAM_SIZE);
+ 
+ #ifdef CFG_GIC
++#ifdef PLATFORM_FLAVOR_mt6789
++register_phys_mem_pgdir(MEM_AREA_IO_SEC, GIC_BASE + GICD_OFFSET,
++			GIC_DIST_REG_SIZE);
++register_phys_mem_pgdir(MEM_AREA_IO_SEC, GIC_BASE + GICR_OFFSET,
++			GIC_REDIST_REG_SIZE * CFG_TEE_CORE_NB_CORE);
++
++void boot_primary_init_intc(void)
++{
++	gic_init_v3(0, GIC_BASE + GICD_OFFSET, GIC_BASE + GICR_OFFSET);
++}
++
++void boot_secondary_init_intc(void)
++{
++	gic_init_per_cpu();
++}
++#else
+ register_phys_mem_pgdir(MEM_AREA_IO_SEC, GIC_BASE + GICD_OFFSET,
+ 			CORE_MMU_PGDIR_SIZE);
+ register_phys_mem_pgdir(MEM_AREA_IO_SEC, GIC_BASE + GICC_OFFSET,
+@@ -32,6 +48,7 @@ void boot_primary_init_intc(void)
+ 	gic_init(GIC_BASE + GICC_OFFSET, GIC_BASE + GICD_OFFSET);
+ }
+ #endif
++#endif
+ 
+ void plat_console_init(void)
+ {

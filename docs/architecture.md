@@ -32,7 +32,7 @@ Stock LK (EL3) → Loki (EL3/EL2) → U-Boot (EL2) → Linux (Non-Secure EL2)
 | GICv3 distributor | `0x0c000000` (`GICD_OFFSET 0x0`) | `platform_config.h` |
 | GICv3 redistributor | `0x0c040000` (`GICR_OFFSET 0x40000`) | `platform_config.h` |
 | Console UART0 | `0x11002000`, 115200 8n1, 26 MHz clock | `platform_config.h` |
-| Cores | 8, `CFG_CORE_CLUSTER_SHIFT=3`, `CFG_CORE_ARM64_PA_BITS=36` | `conf.mk` |
+| Cores | 8, `CFG_CORE_ARM64_PA_BITS=36`; `core_pos_a64.S` maps MPIDR_EL1.Aff1 to the core index | `conf.mk` / `core_pos_a64.S` |
 
 Mainline Linux reserves the same regions: `tee_mem` at `0x70000000`
 (108 MiB no-map carveout, of which OP-TEE uses the first 32 MiB) and

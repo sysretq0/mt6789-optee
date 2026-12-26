@@ -16,9 +16,9 @@ split between upstream-shaped work and device-specific secure-world glue.
 
 | Directory | Count | Scope |
 |---|---:|---|
-| `patches/optee_os/` | 2 | `plat-mediatek` MT6789 platform flavor (`conf.mk`, `platform_config.h`) and GICv3 + MPIDR core-position support (`main.c`) |
-| `patches/optee_keymint/` | 3 | `TA_setAdditionalAttestationInfo` response offset fix, `CFG_EMBEDDED_KEYBOX` + `KM_SELF_SIGN_CERT` support, and boot/vendor patchlevel + full RootOfTrust wiring |
-| **Total** | **5** | |
+| `patches/optee_os/` | 2 | `plat-mediatek` MT6789 platform flavor (`conf.mk`, `platform_config.h`, `core_pos_a64.S`) and GICv3 support (`main.c` init + secondary-core redistributor setup) |
+| `patches/optee_keymint/` | 3 | `TA_setAdditionalAttestationInfo` response offset fix, `CFG_EMBEDDED_KEYBOX` + `KM_SELF_SIGN_CERT` device feature, and boot/vendor patchlevel + RootOfTrust wiring |
+| **Total** | **5** | Not every patch is upstream-targeted — see section 3 |
 
 Application order lives in [`patches/series`](../patches/series).
 
@@ -26,41 +26,52 @@ Application order lives in [`patches/series`](../patches/series).
 
 ## 2. Patch Details
 
-### `optee_os`
+### `optee_os` (upstream-targeted)
 
 1. `0001-plat-mediatek-add-MT6789-platform-flavor.patch`
    - Adds `PLATFORM_FLAVOR=mt6789` to `core/arch/arm/plat-mediatek/conf.mk`
      and `platform_config.h`.
-   - 8 cores, cluster shift 3, GICv3 (`0x0c000000`, GICD `+0x0`, GICR
-     `+0x40000`), 8 GiB DRAM at `0x40000000`, TZDRAM `0x70000000` + 32 MiB,
-     SHMEM `0x7f600000` + 2 MiB, UART0 console at `0x11002000` (26 MHz).
+   - 8 cores, GICv3 (`0x0c000000`, GICD `+0x0`, GICR `+0x40000`), 8 GiB DRAM
+     at `0x40000000`, TZDRAM `0x70000000` + 32 MiB, SHMEM `0x7f600000` +
+     2 MiB, UART0 console at `0x11002000` (26 MHz).
    - Makes the default 1 GiB `CFG_DRAM_SIZE` conditional on the flavor.
-2. `0002-plat-mediatek-mt6789-add-GICv3-and-MPIDR-core-positi.patch`
-   - Maps the GIC distributor and redistributor frames as secure I/O and
-     initialises GICv3 via `gic_init_v3()`.
-   - Implements `get_core_pos_mpidr()` from MPIDR_EL1 bits `[15:8]`.
+   - Adds `core_pos_a64.S` because MT6789 encodes the core index in
+     MPIDR_EL1.Aff1 instead of the generic affinity layout.
+2. `0002-plat-mediatek-mt6789-add-GICv3-support.patch`
+   - Maps the GIC distributor (`GIC_DIST_REG_SIZE`) and the redistributor
+     block for all cores (`GIC_REDIST_REG_SIZE * CFG_TEE_CORE_NB_CORE`) as
+     secure I/O.
+   - Initialises GICv3 via `gic_init_v3()` and implements
+     `boot_secondary_init_intc()` with `gic_init_per_cpu()` so secondary
+     cores configure their own redistributor interface.
 
-Both patches follow OP-TEE commit conventions and are applicable upstream as
-platform support for MT6789.
+These two patches target upstream `optee_os` and follow existing
+`plat-mediatek` conventions (flavor config in `conf.mk`/`platform_config.h`,
+platform core-position override in `core_pos_a64.S`, standard GICv3
+registration, user-selectable options left overridable). They have not
+been posted or acked upstream yet.
 
-### `optee_keymint`
+### `optee_keymint` (mixed upstream/device-specific)
 
 1. `0001-keymaster-ta-fix-setAdditionalAttestationInfo-respon.patch`
    - Advances `out` by the length returned by `TA_serialize_rsp_err()`
-     instead of overwriting the serialized error field.
+     instead of overwriting the serialized error field. General bug fix.
 2. `0002-keymaster-ta-add-CFG_EMBEDDED_KEYBOX-and-KM_SELF_SIG.patch`
-   - Adds `CFG_EMBEDDED_KEYBOX` to compile an attestation keybox
-     (`embedded_keybox.h`, generated from the private keybox tree) into the
-     TA and seed EC/RSA attestation keys and certificates into secure storage.
-   - Adds `KM_SELF_SIGN_CERT` to return a self-signed attestation certificate
-     for a key, and returns `TEE_ERROR_OUT_OF_MEMORY` on allocation failure in
+   - **Device-specific.** Adds `CFG_EMBEDDED_KEYBOX` to compile an
+     attestation keybox (`embedded_keybox.h`, generated from the private
+     keybox tree) into the TA and seed EC/RSA attestation keys and
+     certificates into secure storage. Adds a non-standard
+     `KM_SELF_SIGN_CERT` command (38) to return a self-signed attestation
+     certificate for a key, plus a `TEE_ERROR_OUT_OF_MEMORY` cleanup in
      `TA_read_attest_cert()`.
 3. `0003-keymaster-ta-wire-boot-vendor-patchlevels-and-full-R.patch`
-   - Implements `KM_CONFIGURE_VENDOR_PATCHLEVEL`,
+   - Wires `KM_CONFIGURE_VENDOR_PATCHLEVEL`,
      `KM_CONFIGURE_BOOT_PATCHLEVEL` and `KM_SET_BOOT_PARAMS` instead of
-     stubbing them.
-   - `TA_getRootOfTrust()` falls back to the recorded boot parameters when the
-     AVB TA is unavailable; attestation serialization consumes them.
+     stubbing them; these command IDs already exist in the BayLibre TA.
+   - Adds a `TA_getRootOfTrust()` fallback to recorded boot parameters when
+     the AVB TA is unavailable. The fallback and the boot-params wire
+     format are device-specific and would need to be split out before any
+     upstream submission.
 
 ---
 
@@ -68,10 +79,12 @@ platform support for MT6789.
 
 | Component | Upstream-targeted? | Notes |
 |---|---|---|
-| `patches/optee_os/` | Yes | Generic MT6789 platform support on top of upstream `optee_os` |
-| `patches/optee_keymint/` | Partly | TA keybox/self-sign/RootOfTrust changes target the BayLibre KeyMint TA; `CFG_EMBEDDED_KEYBOX` is a device-provisioning feature |
+| `patches/optee_os/` | Yes | Upstream-shaped MT6789 platform support (pending upstream review) |
+| `patches/optee_keymint/0001` | Yes | General response-offset bug fix |
+| `patches/optee_keymint/0003` | Partly | Wires existing KeyMint commands; AVB-TA fallback and `KM_SET_BOOT_PARAMS` semantics are device-specific and would need splitting |
+| `patches/optee_keymint/0002` | No | Device attestation keybox (`CFG_EMBEDDED_KEYBOX`) and non-standard `KM_SELF_SIGN_CERT` command |
 | `opteed_mt6789/` | No | Binary patching of stock vendor-signed MT6789 BL31 v2.4 (tbase cave, SPD tables). Kept for devices whose BL31 cannot be replaced |
-| `scripts/pack_tee_optee.py`, `scripts/loki_tee/` | No | MediaTek mkimg container repair + cert2 hash override (liblk/Loki convention) |
+| `scripts/pack_tee_optee.py`, `scripts/loki_tee/`, `scripts/teeimg.py` | No | MediaTek mkimg container repair + cert2 hash override (liblk/Loki convention) |
 | `private/keybox/`, `private/prebuilt/` | No | Never redistributed; resolved locally (see `docs/provisioning.md`) |
 
 ---

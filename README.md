@@ -1,8 +1,10 @@
 # mt6789-optee
 
 OP-TEE OS, TF-A `opteed`, and KeyMint/Gatekeeper TAs for the MediaTek
-**MT6789** (Advan X1 / Helio G99), maintained as a clean, email-ready patch
-series on pristine upstream trees (no OP-TEE fork).
+**MT6789** (Advan X1 / Helio G99). The upstream-targeted part is an
+email-ready `plat-mediatek` patch series on pristine `optee_os`; the
+remaining patches and tools are the device-specific secure-world pieces
+needed on a locked Advan X1 (see [`docs/upstream-status.md`](docs/upstream-status.md)).
 
 This is the secure-world companion to the Advan X1 mainline Linux port
 ([`advan-x1-mainline`](https://github.com/sysretq0/advan-x1-mainline)). The
@@ -16,13 +18,16 @@ unlocked bootloader beyond what Loki already uses.
 - **Pinned upstream baselines:**
   - `OP-TEE/optee_os` `master` @ `b124438b52056f3e7af5dcf3e5e835e20d07765b`
   - `BayLibre/android_hardware_baylibre_optee_keymint` `android-16` @ `3b71f699f764b1e59086e61a38168b140c20542b`
-- **Patch queue:** 5 email-ready patches — 2 in `patches/optee_os/`,
-  3 in `patches/optee_keymint/` (listed in `patches/series`)
+- **Patch queue:** 2 upstream-shaped `optee_os` platform patches in
+  `patches/optee_os/`, plus 3 KeyMint TA patches in `patches/optee_keymint/`
+  (1 general fix + device attestation features), listed in `patches/series`
 - **Verification gate:** `./scripts/verify_patches.sh` — clean `git apply`
   onto the pinned baselines, plus series/orphan checks
-- **Device-specific glue (not upstream-targeted):** `opteed_mt6789/` BL31
-  cave SPD, `scripts/pack_tee_optee.py` tee.img packer, `scripts/loki_tee/`
-  mkimg parser and cert2 override
+- **Upstream vs device-specific:** `patches/optee_os/` is upstream-shaped
+  MT6789 platform support (pending upstream review); `patches/optee_keymint/`
+  mixes a general TA bug fix with device-specific keybox/RootOfTrust
+  features; `opteed_mt6789/` (BL31 cave SPD) and the `tee.img` packing tools
+  (`scripts/pack_tee_optee.py`, `scripts/loki_tee/`) are device-only glue
 
 ## Layout
 
