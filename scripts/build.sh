@@ -22,6 +22,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-full}"
 JOBS="${JOBS:-$(nproc)}"
 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+CROSS_COMPILE64="${CROSS_COMPILE64:-$CROSS_COMPILE}"
 COMPILER="${COMPILER:-gcc}"
 OUT="$REPO/build"
 UPSTREAM="$REPO/upstream"
@@ -132,6 +133,7 @@ rm -rf "$OPTEE_OUT"
 # shellcheck disable=SC2046
 make -C "$OUT/src/optee_os" -j"$JOBS" \
     CROSS_COMPILE="$CROSS_COMPILE" \
+    CROSS_COMPILE64="$CROSS_COMPILE64" \
     O="$OPTEE_OUT" \
     "${OPTS_COMPILER[@]}" \
     $(grep -vE '^\s*(#|$)' "$REPO/config/optee_os.mk" | tr '\n' ' ')
@@ -159,6 +161,7 @@ fi
 make -C "$KM_SRC" -j"$JOBS" \
     TA_DEV_KIT_DIR="$TA_DEV_KIT_DIR" \
     CROSS_COMPILE="$CROSS_COMPILE" \
+    CROSS_COMPILE64="$CROSS_COMPILE64" \
     O="$KM_OUT" \
     "${OPTS_COMPILER[@]}" \
     CFG_EMBEDDED_KEYBOX="$KM_KEYBOX" \
@@ -171,6 +174,7 @@ rm -rf "$GK_OUT"
 make -C "$GK_SRC" -j"$JOBS" \
     TA_DEV_KIT_DIR="$TA_DEV_KIT_DIR" \
     CROSS_COMPILE="$CROSS_COMPILE" \
+    CROSS_COMPILE64="$CROSS_COMPILE64" \
     O="$GK_OUT" \
     "${OPTS_COMPILER[@]}" \
     CFG_TA_OPTEE_CORE_API_COMPAT_1_1=y
