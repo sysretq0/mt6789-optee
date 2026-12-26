@@ -1,0 +1,11 @@
+# MT6789 OP-TEE patch application order.
+# Paths are relative to this directory. Cover letters (0000-*) are not applied.
+#
+# optee_os/      — MT6789 platform support on top of OP-TEE/optee_os
+# optee_keymint/ — KeyMint TA keybox / attestation fixes on top of
+#                  BayLibre/android_hardware_baylibre_optee_keymint
+optee_os/0001-plat-mediatek-add-MT6789-platform-flavor.patch
+optee_os/0002-plat-mediatek-mt6789-add-GICv3-and-MPIDR-core-positi.patch
+optee_keymint/0001-keymaster-ta-fix-setAdditionalAttestationInfo-respon.patch
+optee_keymint/0002-keymaster-ta-add-CFG_EMBEDDED_KEYBOX-and-KM_SELF_SIG.patch
+optee_keymint/0003-keymaster-ta-wire-boot-vendor-patchlevels-and-full-R.patch

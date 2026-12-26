@@ -1,0 +1,551 @@
+From 51d587da71832a40828dddb0d22454c094040d65 Mon Sep 17 00:00:00 2001
+From: sysretq0 <sysretq0@proton.me>
+Date: Sat, 26 Dec 2026 15:21:31 +0000
+Subject: [PATCH 3/3] keymaster: ta: wire boot/vendor patchlevels and full
+ RootOfTrust
+
+Wire the Keymaster vendor and boot patchlevel configuration commands and
+KM_SET_BOOT_PARAMS instead of stubbing them:
+
+- KM_CONFIGURE_VENDOR_PATCHLEVEL and KM_CONFIGURE_BOOT_PATCHLEVEL store
+  the first non-zero value supplied and include it in the authorization
+  lists of newly generated and imported keys.
+- KM_SET_BOOT_PARAMS records the OS version and patchlevel, verified boot
+  state, verified boot key and hash, and device lock state.
+  TA_getRootOfTrust() falls back to this data when the AVB TA is
+  unavailable, while keeping the AVB TA as the primary source.
+- Attestation RootOfTrust and authorization list serialization consume
+  the stored verified boot parameters.
+
+Signed-off-by: sysretq0 <sysretq0@proton.me>
+---
+ keymaster/ta/include/keystore_ta.h |   6 -
+ keymaster/ta/include/parameters.h  |  21 ++++
+ keymaster/ta/include/parsel.h      |   5 +-
+ keymaster/ta/include/ta_ca_defs.h  |   2 +
+ keymaster/ta/keystore_ta.c         | 178 ++++++++++++++++++++++++-----
+ keymaster/ta/mbedtls_proxy.c       |  65 +++++++++--
+ keymaster/ta/parameters.c          |  49 ++++----
+ 7 files changed, 255 insertions(+), 71 deletions(-)
+
+diff --git a/keymaster/ta/include/keystore_ta.h b/keymaster/ta/include/keystore_ta.h
+index b5a272c..29da6ad 100644
+--- a/keymaster/ta/include/keystore_ta.h
++++ b/keymaster/ta/include/keystore_ta.h
+@@ -92,10 +92,4 @@ uint64_t identifier_ec[] = { 1, 2, 840, 10045, 2, 1 };
+  *		  XYValue BIT_STRING } }
+  */
+ 
+-typedef struct tee_km_context {
+-	bool version_info_set;
+-	uint32_t os_version;
+-	uint32_t os_patchlevel;
+-} tee_km_context_t;
+-
+ #endif /* ANDROID_OPTEE_KEYSTORE_TA_H */
+diff --git a/keymaster/ta/include/parameters.h b/keymaster/ta/include/parameters.h
+index 491cc61..24fb54b 100644
+--- a/keymaster/ta/include/parameters.h
++++ b/keymaster/ta/include/parameters.h
+@@ -82,6 +82,25 @@ void TA_add_creation_datetime(keymaster_key_param_set_t *params_t, bool replace)
+ void TA_add_os_version_patchlevel(keymaster_key_param_set_t *params_t,
+ 				  uint32_t os_version, uint32_t os_patchlevel);
+ 
++typedef struct tee_km_context {
++	bool version_info_set;
++	uint32_t os_version;
++	uint32_t os_patchlevel;
++	uint32_t vendor_patchlevel;
++	uint32_t boot_patchlevel;
++	bool boot_params_set;
++	bool device_locked;
++	uint32_t verified_boot_state;
++	uint8_t verified_boot_key[32];
++	uint8_t verified_boot_hash[32];
++} tee_km_context_t;
++
++const tee_km_context_t *TA_get_km_context(void);
++
++void TA_add_vendor_boot_patchlevels(keymaster_key_param_set_t *params_t,
++				    uint32_t vendor_patchlevel,
++				    uint32_t boot_patchlevel);
++
+ void TA_add_ec_curve(keymaster_key_param_set_t *params_t, uint32_t key_size);
+ 
+ bool cmpBlobParam(const keymaster_blob_t blob, const keymaster_key_param_t param);
+@@ -180,6 +199,8 @@ static inline const char *TA_tag_to_str(keymaster_tag_t tag)
+ 	TAG_TO_STR(KM_TAG_INCLUDE_UNIQUE_ID)
+ 	TAG_TO_STR(KM_TAG_EXPORTABLE)
+ 	TAG_TO_STR(KM_TAG_ATTESTATION_APPLICATION_ID)
++	TAG_TO_STR(KM_TAG_VENDOR_PATCHLEVEL)
++	TAG_TO_STR(KM_TAG_BOOT_PATCHLEVEL)
+ 	default: return "Unknown tag";
+ 	}
+ }
+diff --git a/keymaster/ta/include/parsel.h b/keymaster/ta/include/parsel.h
+index 68ebd41..a915502 100644
+--- a/keymaster/ta/include/parsel.h
++++ b/keymaster/ta/include/parsel.h
+@@ -26,11 +26,12 @@
+ #include "ta_ca_defs.h"
+ 
+ #define MAX_OCTET_COUNT 10
+-#define ADDITIONAL_TAGS 6 /*
++#define ADDITIONAL_TAGS 10 /*
+ 			   * Number of tags that can be added
+ 			   * (KM_TAG_ORIGIN, KM_TAG_CREATION_DATETIME,
+ 			   * KM_TAG_OS_VERSION, KM_TAG_OS_PATCHLEVEL,
+-			   * KM_TAG_KEY_SIZE,
++			   * KM_TAG_VENDOR_PATCHLEVEL, KM_TAG_BOOT_PATCHLEVEL,
++			   * KM_TAG_EC_CURVE, KM_TAG_KEY_SIZE,
+ 			   * KM_TAG_RSA_PUBLIC_EXPONENT)
+ 			   */
+ 
+diff --git a/keymaster/ta/include/ta_ca_defs.h b/keymaster/ta/include/ta_ca_defs.h
+index f2acd89..5636049 100644
+--- a/keymaster/ta/include/ta_ca_defs.h
++++ b/keymaster/ta/include/ta_ca_defs.h
+@@ -147,6 +147,8 @@ typedef enum {
+ 								 * applications of which one has initiated a
+ 								 * key attestation
+ 								 */
++	KM_TAG_VENDOR_PATCHLEVEL = KM_UINT | 718,	   /* Vendor patch level (YYYYMMDD) */
++	KM_TAG_BOOT_PATCHLEVEL = KM_UINT | 719,		   /* Boot image patch level (YYYYMMDD) */
+ 
+ 	/* Tags used only to provide data to or receive data from operations */
+ 	KM_TAG_ASSOCIATED_DATA = KM_BYTES | 1000, /* Used to provide associated data for AEAD modes. */
+diff --git a/keymaster/ta/keystore_ta.c b/keymaster/ta/keystore_ta.c
+index f4e6ed3..1b1280f 100644
+--- a/keymaster/ta/keystore_ta.c
++++ b/keymaster/ta/keystore_ta.c
+@@ -287,6 +287,11 @@ static uint32_t tee_get_os_patchlevel(void)
+ 	return optee_km_context.os_patchlevel;
+ }
+ 
++const tee_km_context_t *TA_get_km_context(void)
++{
++	return &optee_km_context;
++}
++
+ 
+ static keymaster_error_t TA_getHmacSharingParameters(TEE_Param params[TEE_NUM_PARAMS])
+ {
+@@ -373,38 +378,41 @@ static keymaster_error_t TA_getRootOfTrust(TEE_Param params[TEE_NUM_PARAMS])
+ 		goto cleanup;
+ 	}
+ 	
+-	/* Open session with AVB TA to retrieve Root of Trust */
++	/* Open session with AVB TA to retrieve Root of Trust, fallback to boot params */
+ 	res = TEE_OpenTASession(&avb_uuid, TEE_TIMEOUT_INFINITE, 0, NULL,
+ 						   &avb_session, NULL);
+-	if (res != TEE_SUCCESS) {
+-		EMSG("Failed to open AVB TA session: %x", res);
+-		error = KM_ERROR_SECURE_HW_COMMUNICATION_FAILED;
+-		goto cleanup;
++	if (res == TEE_SUCCESS) {
++		param_types = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
++									 TEE_PARAM_TYPE_MEMREF_OUTPUT,
++									 TEE_PARAM_TYPE_NONE,
++									 TEE_PARAM_TYPE_NONE);
++
++		TEE_MemFill(avb_params, 0, sizeof(avb_params));
++
++		avb_params[0].memref.buffer = (void *)ROT_PERSIST_NAME;
++		avb_params[0].memref.size = strlen(ROT_PERSIST_NAME);
++		avb_params[1].memref.buffer = &rot;
++		avb_params[1].memref.size = sizeof(rot);
++
++		res = TEE_InvokeTACommand(avb_session, TEE_TIMEOUT_INFINITE,
++								 TA_AVB_CMD_READ_PERSIST_VALUE,
++								 param_types, avb_params, NULL);
+ 	}
+-	
+-	/* Read Root of Trust data from AVB TA persistent storage */
+-	param_types = TEE_PARAM_TYPES(TEE_PARAM_TYPE_MEMREF_INPUT,
+-								 TEE_PARAM_TYPE_MEMREF_OUTPUT,
+-								 TEE_PARAM_TYPE_NONE,
+-								 TEE_PARAM_TYPE_NONE);
+-	
+-	TEE_MemFill(avb_params, 0, sizeof(avb_params));
+-	
+-	avb_params[0].memref.buffer = (void *)ROT_PERSIST_NAME;
+-	avb_params[0].memref.size = strlen(ROT_PERSIST_NAME);
+-	avb_params[1].memref.buffer = &rot;
+-	avb_params[1].memref.size = sizeof(rot);
+-
+-	res = TEE_InvokeTACommand(avb_session, TEE_TIMEOUT_INFINITE,
+-							 TA_AVB_CMD_READ_PERSIST_VALUE,
+-							 param_types, avb_params, NULL);
+-	
++
+ 	if (res != TEE_SUCCESS) {
+-		EMSG("Failed to read Root of Trust from AVB TA: %x", res);
+-		error = KM_ERROR_SECURE_HW_COMMUNICATION_FAILED;
+-		goto cleanup_session;
++		if (!optee_km_context.boot_params_set) {
++			EMSG("Failed to read Root of Trust from AVB TA: %x", res);
++			error = KM_ERROR_SECURE_HW_COMMUNICATION_FAILED;
++			goto cleanup_session;
++		}
++		TEE_MemFill(&rot, 0, sizeof(rot));
++		rot.device_locked = optee_km_context.device_locked;
++		rot.verified_boot_state = optee_km_context.verified_boot_state;
++		TEE_MemMove(rot.verified_boot_key, optee_km_context.verified_boot_key,
++			    sizeof(rot.verified_boot_key));
++		TEE_MemMove(rot.verified_boot_hash, optee_km_context.verified_boot_hash,
++			    sizeof(rot.verified_boot_hash));
+ 	}
+-	DMSG("TA_getRootOfTrust: Données Root of Trust lues avec succès depuis AVB TA");
+ 	
+ 	DMSG("Root of Trust retrieved successfully");
+ 	DMSG("Device locked: %u", rot.device_locked);
+@@ -889,6 +897,100 @@ out:
+ 	return error;
+ }
+ 
++static keymaster_error_t TA_configureUint32Param(TEE_Param params[TEE_NUM_PARAMS],
++						 uint32_t *target)
++{
++	uint8_t *in = (uint8_t *)params[0].memref.buffer;
++	uint8_t *in_end = in + (size_t)params[0].memref.size;
++	uint8_t *out = (uint8_t *)params[1].memref.buffer + sizeof(keymaster_error_t);
++	uint32_t value = 0;
++	keymaster_error_t error = KM_ERROR_OK;
++
++	if (TA_is_out_of_bounds(in, in_end, sizeof(value))) {
++		EMSG("Out of input array bounds on deserialization");
++		error = KM_ERROR_INSUFFICIENT_BUFFER_SPACE;
++		goto out;
++	}
++
++	memcpy(&value, in, sizeof(value));
++	if (*target == 0)
++		*target = value;
++
++out:
++	params[1].memref.size = out - (uint8_t *)params[1].memref.buffer;
++
++	return error;
++}
++
++static keymaster_error_t TA_setBootParams(TEE_Param params[TEE_NUM_PARAMS])
++{
++	uint8_t *in = (uint8_t *)params[0].memref.buffer;
++	uint8_t *in_end = in + (size_t)params[0].memref.size;
++	uint8_t *out = (uint8_t *)params[1].memref.buffer + sizeof(keymaster_error_t);
++	keymaster_error_t error = KM_ERROR_OK;
++	uint32_t os_version = 0;
++	uint32_t os_patchlevel = 0;
++	uint32_t device_locked = 0;
++	uint32_t verified_boot_state = 0;
++	keymaster_blob_t vb_key = EMPTY_BLOB;
++	keymaster_blob_t vb_hash = EMPTY_BLOB;
++	size_t copy_len = 0;
++
++	if (TA_is_out_of_bounds(in, in_end, sizeof(uint32_t) * 4)) {
++		EMSG("Out of input array bounds on deserialization");
++		error = KM_ERROR_INSUFFICIENT_BUFFER_SPACE;
++		goto out;
++	}
++
++	memcpy(&os_version, in, sizeof(os_version));
++	in += sizeof(os_version);
++	memcpy(&os_patchlevel, in, sizeof(os_patchlevel));
++	in += sizeof(os_patchlevel);
++	memcpy(&device_locked, in, sizeof(device_locked));
++	in += sizeof(device_locked);
++	memcpy(&verified_boot_state, in, sizeof(verified_boot_state));
++	in += sizeof(verified_boot_state);
++
++	in += TA_deserialize_blob_akms(in, in_end, &vb_key, false, &error, false);
++	if (error != KM_ERROR_OK)
++		goto out;
++
++	in += TA_deserialize_blob_akms(in, in_end, &vb_hash, false, &error, false);
++	if (error != KM_ERROR_OK)
++		goto out;
++
++	if (!optee_km_context.boot_params_set) {
++		if (!optee_km_context.version_info_set && os_version != 0) {
++			optee_km_context.os_version = os_version;
++			optee_km_context.os_patchlevel = os_patchlevel;
++			optee_km_context.version_info_set = true;
++		}
++		optee_km_context.device_locked = (device_locked != 0);
++		optee_km_context.verified_boot_state = verified_boot_state;
++
++		TEE_MemFill(optee_km_context.verified_boot_key, 0,
++			    sizeof(optee_km_context.verified_boot_key));
++		copy_len = vb_key.data_length > sizeof(optee_km_context.verified_boot_key) ?
++			   sizeof(optee_km_context.verified_boot_key) : vb_key.data_length;
++		if (copy_len > 0 && vb_key.data)
++			TEE_MemMove(optee_km_context.verified_boot_key, vb_key.data, copy_len);
++
++		TEE_MemFill(optee_km_context.verified_boot_hash, 0,
++			    sizeof(optee_km_context.verified_boot_hash));
++		copy_len = vb_hash.data_length > sizeof(optee_km_context.verified_boot_hash) ?
++			   sizeof(optee_km_context.verified_boot_hash) : vb_hash.data_length;
++		if (copy_len > 0 && vb_hash.data)
++			TEE_MemMove(optee_km_context.verified_boot_hash, vb_hash.data, copy_len);
++
++		optee_km_context.boot_params_set = true;
++	}
++
++out:
++	params[1].memref.size = out - (uint8_t *)params[1].memref.buffer;
++
++	return error;
++}
++
+ static keymaster_error_t TA_getVersion(TEE_Param params[TEE_NUM_PARAMS])
+ {
+ 	uint8_t *out = NULL;
+@@ -1047,6 +1149,9 @@ static keymaster_error_t TA_generateKey(TEE_Param params[TEE_NUM_PARAMS])
+ 	TA_add_origin(&params_t, KM_ORIGIN_GENERATED, true);
+ 	TA_add_creation_datetime(&params_t, true);
+ 	TA_add_os_version_patchlevel(&params_t, os_version, os_patchlevel);
++	TA_add_vendor_boot_patchlevels(&params_t,
++				       optee_km_context.vendor_patchlevel,
++				       optee_km_context.boot_patchlevel);
+ 
+ 	/* Parse mandatory and optional parameters */
+ 	error = TA_parse_params(params_t, &key_algorithm, &key_size,
+@@ -1368,6 +1473,11 @@ static keymaster_error_t TA_importKey(TEE_Param params[TEE_NUM_PARAMS])
+ 		}
+ 	}
+ 	TA_add_to_params(&params_t, key_size, key_rsa_public_exponent);
++	TA_add_os_version_patchlevel(&params_t, tee_get_os_version(),
++				     tee_get_os_patchlevel());
++	TA_add_vendor_boot_patchlevels(&params_t,
++				       optee_km_context.vendor_patchlevel,
++				       optee_km_context.boot_patchlevel);
+ 	error = TA_fill_characteristics(&characts, &params_t, &characts_size);
+ 	if (error != KM_ERROR_OK)
+ 		goto out;
+@@ -2669,7 +2779,17 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx __unused, uint32_t cmd_id,
+ 		break;
+ 	case KM_CONFIGURE_VENDOR_PATCHLEVEL:
+ 		DMSG("KM_CONFIGURE_VENDOR_PATCHLEVEL");
+-		error = TA_stubOperation(params);
++		error = TA_configureUint32Param(params,
++						&optee_km_context.vendor_patchlevel);
++		break;
++	case KM_CONFIGURE_BOOT_PATCHLEVEL:
++		DMSG("KM_CONFIGURE_BOOT_PATCHLEVEL");
++		error = TA_configureUint32Param(params,
++						&optee_km_context.boot_patchlevel);
++		break;
++	case KM_SET_BOOT_PARAMS:
++		DMSG("KM_SET_BOOT_PARAMS");
++		error = TA_setBootParams(params);
+ 		break;
+ 	case KM_GET_SUPPORTED_ALGORITHMS:
+ 	case KM_GET_SUPPORTED_BLOCK_MODES:
+@@ -2719,7 +2839,6 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx __unused, uint32_t cmd_id,
+ 		DMSG("KM_APPEND_ATTESTATION_CERT_CHAIN");
+ 		error = TA_AppendAttestationCertKey(params);
+ 		break;
+-	case KM_SET_BOOT_PARAMS:
+ 	case KM_ATAP_SET_CA_RESPONSE_BEGIN:
+ 	case KM_ATAP_SET_CA_RESPONSE_UPDATE:
+ 	case KM_ATAP_SET_CA_RESPONSE_FINISH:
+@@ -2729,7 +2848,6 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx __unused, uint32_t cmd_id,
+ 	case KM_SET_WRAPPED_ATTESTATION_KEY:
+ 	case KM_SET_ATTESTATION_IDS:
+ 	case KM_SET_ATTESTATION_IDS_KM3:
+-	case KM_CONFIGURE_BOOT_PATCHLEVEL:
+ 		error = TA_unimplementedOperation(params);
+ 		break;
+ #endif
+diff --git a/keymaster/ta/mbedtls_proxy.c b/keymaster/ta/mbedtls_proxy.c
+index 660799c..06907f7 100644
+--- a/keymaster/ta/mbedtls_proxy.c
++++ b/keymaster/ta/mbedtls_proxy.c
+@@ -3,6 +3,7 @@
+ 
+ #include <attestation.h>
+ #include <generator.h>
++#include <parameters.h>
+ 
+ #include <mbedtls/aes.h>
+ #include <mbedtls/base64.h>
+@@ -29,8 +30,8 @@
+ 
+ #define REP_TAG_MAX_VALUES 10
+ #define MBEDTLS_ASN1_RAW_DATA 0
+-#define KEYMASTER_VERSION 3
+-#define ATTESTATION_VERSION 2
++#define KEYMASTER_VERSION 300
++#define ATTESTATION_VERSION 300
+ #define TIME_STRLEN 15
+ 
+ #define MBEDTLS_OID_ATTESTATION "\x2B\x06\x01\x04\x01\xD6\x79\x02\x01\x11"
+@@ -84,6 +85,8 @@ static uint8_t key_stub[32] = { 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+ 				0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+ 				0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa };
+ 
++static uint8_t zero_hash_stub[32] = { 0 };
++
+ static uint8_t unique_id_stub[16] = { 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb,
+ 					  0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb };
+ 
+@@ -1460,20 +1463,43 @@ static int asn1_write_rot(uint8_t verified_boot, unsigned char **p, size_t *len)
+ 	unsigned char buf[ASN1_BUF_LEN_DEFAULT];
+ 	unsigned char *ptr = buf + sizeof(buf);
+ 	unsigned char *start = buf;
+-	//TODO: insert real device lock_state
++	const tee_km_context_t *ctx = TA_get_km_context();
++	const uint8_t *vb_key = key_stub;
++	size_t vb_key_len = sizeof(key_stub);
++	const uint8_t *vb_hash = zero_hash_stub;
++	size_t vb_hash_len = sizeof(zero_hash_stub);
+ 	int lock_state = 0;
+-	
++	uint8_t vb_state = verified_boot;
++
+ 	/* Ensure start is not NULL to avoid false compiler warning */
+ 	if (!start) return -1;
+ 
++	if (ctx && ctx->boot_params_set) {
++		lock_state = ctx->device_locked ? 1 : 0;
++		vb_state = (uint8_t)ctx->verified_boot_state;
++		vb_key = ctx->verified_boot_key;
++		vb_key_len = sizeof(ctx->verified_boot_key);
++		vb_hash = ctx->verified_boot_hash;
++		vb_hash_len = sizeof(ctx->verified_boot_hash);
++	}
++
++	/* RootOfTrust DER fields encoded backwards:
++	 * verifiedBootKey, deviceLocked, verifiedBootState, verifiedBootHash */
+ 	MBEDTLS_ASN1_CHK_ADD(len_ret,
+-				 mbedtls_asn1_write_enum(&ptr, start, verified_boot));
++			     mbedtls_asn1_write_octet_string(&ptr, start,
++							     vb_hash,
++							     vb_hash_len));
+ 
+-	MBEDTLS_ASN1_CHK_ADD(len_ret, mbedtls_asn1_write_bool(&ptr, start, lock_state));
++	MBEDTLS_ASN1_CHK_ADD(len_ret,
++			     mbedtls_asn1_write_enum(&ptr, start, vb_state));
+ 
+-	MBEDTLS_ASN1_CHK_ADD(len_ret, mbedtls_asn1_write_octet_string(&ptr, start,
+-									  key_stub,
+-									  sizeof(key_stub)));
++	MBEDTLS_ASN1_CHK_ADD(len_ret,
++			     mbedtls_asn1_write_bool(&ptr, start, lock_state));
++
++	MBEDTLS_ASN1_CHK_ADD(len_ret,
++			     mbedtls_asn1_write_octet_string(&ptr, start,
++							     vb_key,
++							     vb_key_len));
+ 
+ 	MBEDTLS_ASN1_CHK_ADD(len_ret,
+ 				 mbedtls_asn1_write_len(&ptr, start, (size_t)len_ret));
+@@ -1764,6 +1790,8 @@ static struct attestation_tags {
+ 	keymaster_tag_t tag;
+ 	int context;
+ } auth_tag_list[] = {
++	{ KM_TAG_BOOT_PATCHLEVEL, 719 },
++	{ KM_TAG_VENDOR_PATCHLEVEL, 718 },
+ 	{ KM_TAG_ATTESTATION_APPLICATION_ID, 709 },
+ 	{ KM_TAG_OS_PATCHLEVEL, 706 },
+ 	{ KM_TAG_OS_VERSION, 705 },
+@@ -2250,8 +2278,23 @@ static int write_authorization_lists(keymaster_key_characteristics_t *chr,
+ 		par_count = extract_param(params, sizeof(params) / sizeof(params[0]),
+ 					  auth_tag_list[i].tag, par_ptr, &is_hw);
+ 
+-		if (!par_count)
+-			continue;
++		if (!par_count) {
++			const tee_km_context_t *km_ctx = TA_get_km_context();
++
++			if (auth_tag_list[i].tag == KM_TAG_VENDOR_PATCHLEVEL &&
++			    km_ctx->vendor_patchlevel != 0) {
++				uint_par = km_ctx->vendor_patchlevel;
++				is_hw = true;
++				par_count = 1;
++			} else if (auth_tag_list[i].tag == KM_TAG_BOOT_PATCHLEVEL &&
++				   km_ctx->boot_patchlevel != 0) {
++				uint_par = km_ctx->boot_patchlevel;
++				is_hw = true;
++				par_count = 1;
++			} else {
++				continue;
++			}
++		}
+ 
+ 		DMSG("Tag %s, count = %zu, HW_ENFORCED = %d",
+ 			 TA_tag_to_str(auth_tag_list[i].tag), par_count, is_hw);
+diff --git a/keymaster/ta/parameters.c b/keymaster/ta/parameters.c
+index 228b125..acc4212 100644
+--- a/keymaster/ta/parameters.c
++++ b/keymaster/ta/parameters.c
+@@ -333,6 +333,8 @@ keymaster_error_t TA_fill_characteristics(keymaster_key_characteristics_t *chara
+ 		case KM_TAG_DIGEST:
+ 		case KM_TAG_OS_VERSION:
+ 		case KM_TAG_OS_PATCHLEVEL:
++		case KM_TAG_VENDOR_PATCHLEVEL:
++		case KM_TAG_BOOT_PATCHLEVEL:
+ 			if (MAX_ENFORCED_PARAMS_COUNT <=
+ 				characteristics->hw_enforced.length)
+ 				return KM_ERROR_INVALID_KEY_BLOB;
+@@ -493,35 +495,38 @@ void TA_add_creation_datetime(keymaster_key_param_set_t *params_t, bool replace)
+ 	}
+ }
+ 
+-void TA_add_os_version_patchlevel(keymaster_key_param_set_t *params_t,
+-				  uint32_t os_version, uint32_t os_patchlevel)
++static void TA_set_uint_param(keymaster_key_param_set_t *params_t,
++			      keymaster_tag_t tag, uint32_t value)
+ {
+ 	size_t i;
+-	DMSG("%s %d", __func__, __LINE__);
+ 
+ 	for (i = 0; i < params_t->length; i++) {
+-		if (params_t->params[i].tag == KM_TAG_OS_VERSION) {
+-			params_t->params[i].key_param.integer = os_version;
+-			break;
++		if (params_t->params[i].tag == tag) {
++			params_t->params[i].key_param.integer = value;
++			return;
+ 		}
+ 	}
+-	if (i == params_t->length) {
+-		(params_t->params + params_t->length)->tag = KM_TAG_OS_VERSION;
+-		(params_t->params + params_t->length)->key_param.integer = os_version;
+-		params_t->length++;
+-	}
++	(params_t->params + params_t->length)->tag = tag;
++	(params_t->params + params_t->length)->key_param.integer = value;
++	params_t->length++;
++}
+ 
+-	for (i = 0; i < params_t->length; i++) {
+-		if (params_t->params[i].tag == KM_TAG_OS_PATCHLEVEL) {
+-			params_t->params[i].key_param.integer = os_patchlevel;
+-			break;
+-		}
+-	}
+-	if (i == params_t->length) {
+-		(params_t->params + params_t->length)->tag = KM_TAG_OS_PATCHLEVEL;
+-		(params_t->params + params_t->length)->key_param.integer = os_patchlevel;
+-		params_t->length++;
+-	}
++void TA_add_os_version_patchlevel(keymaster_key_param_set_t *params_t,
++				  uint32_t os_version, uint32_t os_patchlevel)
++{
++	DMSG("%s %d", __func__, __LINE__);
++	TA_set_uint_param(params_t, KM_TAG_OS_VERSION, os_version);
++	TA_set_uint_param(params_t, KM_TAG_OS_PATCHLEVEL, os_patchlevel);
++}
++
++void TA_add_vendor_boot_patchlevels(keymaster_key_param_set_t *params_t,
++				    uint32_t vendor_patchlevel,
++				    uint32_t boot_patchlevel)
++{
++	if (vendor_patchlevel != 0)
++		TA_set_uint_param(params_t, KM_TAG_VENDOR_PATCHLEVEL, vendor_patchlevel);
++	if (boot_patchlevel != 0)
++		TA_set_uint_param(params_t, KM_TAG_BOOT_PATCHLEVEL, boot_patchlevel);
+ }
+ 
+ void TA_add_ec_curve(keymaster_key_param_set_t *params_t, uint32_t key_size)

@@ -1,0 +1,503 @@
+From 176cbae86f98e60910958fc8d5139f4908f57f10 Mon Sep 17 00:00:00 2001
+From: sysretq0 <sysretq0@proton.me>
+Date: Sat, 26 Dec 2026 15:21:31 +0000
+Subject: [PATCH 2/3] keymaster: ta: add CFG_EMBEDDED_KEYBOX and
+ KM_SELF_SIGN_CERT
+
+Add a CFG_EMBEDDED_KEYBOX build option that embeds a device attestation
+keybox into the TA: the EC and RSA attestation private keys and their
+certificate chains are compiled in from a generated embedded_keybox.h.
+
+When the option is enabled the TA seeds the attestation key and root
+certificates into secure storage at initialisation if the key is
+missing, or if the stored leaf certificate does not match the embedded
+one. A new KM_SELF_SIGN_CERT command returns a self-signed attestation
+certificate for a key so callers can obtain a certificate without a
+pre-provisioned chain.
+
+While at it, return TEE_ERROR_OUT_OF_MEMORY instead of a Keymaster
+error code from TA_read_attest_cert() when the certificate allocation
+fails.
+
+Signed-off-by: sysretq0 <sysretq0@proton.me>
+---
+ keymaster/ta/Makefile                |   6 +-
+ keymaster/ta/attestation.c           | 137 ++++++++++++++++++++++++++-
+ keymaster/ta/include/common.h        |   1 +
+ keymaster/ta/include/mbedtls_proxy.h |   5 +
+ keymaster/ta/keystore_ta.c           | 127 ++++++++++++++++++++++++-
+ keymaster/ta/mbedtls_proxy.c         |  76 +++++++++++++--
+ 6 files changed, 336 insertions(+), 16 deletions(-)
+
+diff --git a/keymaster/ta/Makefile b/keymaster/ta/Makefile
+index cfff1a7..542b86c 100644
+--- a/keymaster/ta/Makefile
++++ b/keymaster/ta/Makefile
+@@ -1,7 +1,11 @@
+ CFG_TEE_TA_LOG_LEVEL ?= 2
++CFG_TA_OPTEE_CORE_API_COMPAT_1_1 ?= y
++CFG_EMBEDDED_KEYBOX ?= y
+ CPPFLAGS += -DCFG_TEE_TA_LOG_LEVEL=$(CFG_TEE_TA_LOG_LEVEL)
+ 
+-ifeq ($(CFG_ATTESTATION_PROVISIONING), y)
++ifeq ($(CFG_EMBEDDED_KEYBOX), y)
++CFLAGS += -DCFG_EMBEDDED_KEYBOX=1
++else ifeq ($(CFG_ATTESTATION_PROVISIONING), y)
+ CFLAGS += -DCFG_ATTESTATION_PROVISIONING=1
+ else
+ $(warning Provisioning disabled.)
+diff --git a/keymaster/ta/attestation.c b/keymaster/ta/attestation.c
+index 2a070b9..2f41806 100644
+--- a/keymaster/ta/attestation.c
++++ b/keymaster/ta/attestation.c
+@@ -159,7 +159,7 @@ TEE_Result TA_open_root_ec_attest_cert(TEE_ObjectHandle *attCert)
+ 	return res;
+ }
+ 
+-#ifdef CFG_ATTESTATION_PROVISIONING
++#if defined(CFG_ATTESTATION_PROVISIONING) || defined(CFG_EMBEDDED_KEYBOX)
+ static TEE_Result TA_set_rsa_attest_key(keymaster_blob_t key_data)
+ {
+ 	TEE_Result result = TEE_ERROR_BAD_PARAMETERS;
+@@ -383,8 +383,9 @@ error_2:
+ error_1:
+ 	return res;
+ }
++#endif /* CFG_ATTESTATION_PROVISIONING || CFG_EMBEDDED_KEYBOX */
+ 
+-#else // CFG_ATTESTATION_PROVISIONING
++#if !defined(CFG_ATTESTATION_PROVISIONING) && !defined(CFG_EMBEDDED_KEYBOX)
+ 
+ static TEE_Result TA_create_rsa_attest_key(void)
+ {
+@@ -774,7 +775,135 @@ TEE_Result TA_gen_key_attest_cert(uint32_t type, TEE_ObjectHandle attestedKey,
+ 	return res;
+ }
+ 
+-#ifndef CFG_ATTESTATION_PROVISIONING
++#ifdef CFG_EMBEDDED_KEYBOX
++#include "embedded_keybox.h"
++
++static void TA_delete_attest_obj(const uint8_t *id, size_t id_len)
++{
++	TEE_ObjectHandle obj = TEE_HANDLE_NULL;
++	uint32_t flags = TEE_DATA_FLAG_ACCESS_READ | TEE_DATA_FLAG_ACCESS_WRITE |
++			 TEE_DATA_FLAG_ACCESS_WRITE_META;
++
++	if (TEE_OpenPersistentObject(TEE_STORAGE_PRIVATE, id, id_len, flags, &obj) ==
++	    TEE_SUCCESS) {
++		TEE_CloseAndDeletePersistentObject1(obj);
++	}
++}
++
++static bool TA_attest_cert0_matches(TEE_Result (*open_fn)(TEE_ObjectHandle *),
++				    const uint8_t *expected, uint32_t expected_len)
++{
++	TEE_ObjectHandle cert_obj = TEE_HANDLE_NULL;
++	uint32_t stored_len = 0;
++	uint32_t actual_read = 0;
++	uint8_t *buf = NULL;
++	bool match = false;
++
++	if (open_fn(&cert_obj) != TEE_SUCCESS)
++		return false;
++
++	if (TEE_ReadObjectData(cert_obj, &stored_len, sizeof(uint32_t), &actual_read) !=
++		    TEE_SUCCESS ||
++	    actual_read != sizeof(uint32_t) || stored_len != expected_len) {
++		goto out;
++	}
++
++	buf = TEE_Malloc(expected_len, TEE_MALLOC_FILL_ZERO);
++	if (!buf)
++		goto out;
++
++	if (TEE_ReadObjectData(cert_obj, buf, expected_len, &actual_read) == TEE_SUCCESS &&
++	    actual_read == expected_len &&
++	    TEE_MemCompare(buf, expected, expected_len) == 0) {
++		match = true;
++	}
++
++	TEE_Free(buf);
++out:
++	TA_close_attest_obj(cert_obj);
++	return match;
++}
++
++static bool TA_attest_key_exists(TEE_Result (*open_fn)(TEE_ObjectHandle *))
++{
++	TEE_ObjectHandle key_obj = TEE_HANDLE_NULL;
++
++	if (open_fn(&key_obj) != TEE_SUCCESS)
++		return false;
++
++	TA_close_attest_obj(key_obj);
++	return true;
++}
++
++TEE_Result TA_create_attest_objs(void)
++{
++	TEE_Result res = TEE_SUCCESS;
++	const keymaster_blob_t rsa_key_blob = {
++		.data = (uint8_t *)embedded_rsa_key_der,
++		.data_length = sizeof(embedded_rsa_key_der),
++	};
++	const keymaster_blob_t rsa_certs[] = {
++		{ (uint8_t *)embedded_rsa_cert_0_der, sizeof(embedded_rsa_cert_0_der) },
++		{ (uint8_t *)embedded_rsa_cert_1_der, sizeof(embedded_rsa_cert_1_der) },
++		{ (uint8_t *)embedded_rsa_cert_2_der, sizeof(embedded_rsa_cert_2_der) },
++	};
++	const keymaster_blob_t ec_key_blob = {
++		.data = (uint8_t *)embedded_ec_key_der,
++		.data_length = sizeof(embedded_ec_key_der),
++	};
++	const keymaster_blob_t ec_certs[] = {
++		{ (uint8_t *)embedded_ec_cert_0_der, sizeof(embedded_ec_cert_0_der) },
++		{ (uint8_t *)embedded_ec_cert_1_der, sizeof(embedded_ec_cert_1_der) },
++		{ (uint8_t *)embedded_ec_cert_2_der, sizeof(embedded_ec_cert_2_der) },
++	};
++
++	if (!TA_attest_key_exists(TA_open_rsa_attest_key) ||
++	    !TA_attest_cert0_matches(TA_open_root_rsa_attest_cert,
++				     embedded_rsa_cert_0_der,
++				     sizeof(embedded_rsa_cert_0_der))) {
++		IMSG("Seeding embedded RSA keybox into secure storage");
++		TA_delete_attest_obj(RsaAttKeyID, sizeof(RsaAttKeyID));
++		TA_delete_attest_obj(RSARootAttCertID, sizeof(RSARootAttCertID));
++
++		res = TA_set_rsa_attest_key(rsa_key_blob);
++		if (res != TEE_SUCCESS) {
++			EMSG("Failed to seed embedded RSA key, res=%x", res);
++			return res;
++		}
++		for (size_t i = 0; i < sizeof(rsa_certs) / sizeof(rsa_certs[0]); i++) {
++			res = TA_append_root_rsa_attest_cert(rsa_certs[i]);
++			if (res != TEE_SUCCESS) {
++				EMSG("Failed to seed embedded RSA cert[%zu], res=%x", i, res);
++				return res;
++			}
++		}
++	}
++
++	if (!TA_attest_key_exists(TA_open_ec_attest_key) ||
++	    !TA_attest_cert0_matches(TA_open_root_ec_attest_cert,
++				     embedded_ec_cert_0_der,
++				     sizeof(embedded_ec_cert_0_der))) {
++		IMSG("Seeding embedded EC keybox into secure storage");
++		TA_delete_attest_obj(EcAttKeyID, sizeof(EcAttKeyID));
++		TA_delete_attest_obj(ECRootAttCertID, sizeof(ECRootAttCertID));
++
++		res = TA_set_ec_attest_key(ec_key_blob);
++		if (res != TEE_SUCCESS) {
++			EMSG("Failed to seed embedded EC key, res=%x", res);
++			return res;
++		}
++		for (size_t i = 0; i < sizeof(ec_certs) / sizeof(ec_certs[0]); i++) {
++			res = TA_append_root_ec_attest_cert(ec_certs[i]);
++			if (res != TEE_SUCCESS) {
++				EMSG("Failed to seed embedded EC cert[%zu], res=%x", i, res);
++				return res;
++			}
++		}
++	}
++
++	return TEE_SUCCESS;
++}
++#elif !defined(CFG_ATTESTATION_PROVISIONING)
+ TEE_Result TA_create_attest_objs(void)
+ {
+ 	TEE_Result res = TEE_SUCCESS;
+@@ -933,7 +1062,7 @@ TEE_Result TA_read_attest_cert(TEE_ObjectHandle attObj,
+ 		pBuf = TEE_Malloc(nCertLen, TEE_MALLOC_FILL_ZERO);
+ 		if (pBuf == NULL) {
+ 			EMSG("Failed to allocate memory for root certificate data");
+-			res = KM_ERROR_MEMORY_ALLOCATION_FAILED;
++			res = TEE_ERROR_OUT_OF_MEMORY;
+ 			goto error;
+ 		}
+ 
+diff --git a/keymaster/ta/include/common.h b/keymaster/ta/include/common.h
+index fc8eb91..32c383e 100644
+--- a/keymaster/ta/include/common.h
++++ b/keymaster/ta/include/common.h
+@@ -80,6 +80,7 @@ enum keystore_command {
+ 	KM_GET_HW_INFO					= (35 << KEYMASTER_REQ_SHIFT),
+ 	KM_GENERATE_CSR_V2				= (36 << KEYMASTER_REQ_SHIFT),
+ 	KM_SET_ADDITIONAL_ATTESTATION_INFO = (37 << KEYMASTER_REQ_SHIFT),
++	KM_SELF_SIGN_CERT				= (38 << KEYMASTER_REQ_SHIFT),
+ 
+ 	// Bootloader/provisioning calls.
+ 	KM_SET_BOOT_PARAMS = (0x1000 << KEYMASTER_REQ_SHIFT),
+diff --git a/keymaster/ta/include/mbedtls_proxy.h b/keymaster/ta/include/mbedtls_proxy.h
+index 85bbacd..c3da4ed 100644
+--- a/keymaster/ta/include/mbedtls_proxy.h
++++ b/keymaster/ta/include/mbedtls_proxy.h
+@@ -78,6 +78,11 @@ TEE_Result TA_gen_attest_cert(TEE_ObjectHandle attestedKey,
+ 				  keymaster_algorithm_t alg,
+ 				  keymaster_cert_chain_t *cert_chain);
+ 
++TEE_Result TA_gen_self_signed_cert(TEE_ObjectHandle attestedKey,
++				   keymaster_key_characteristics_t *key_chr,
++				   uint32_t key_type,
++				   keymaster_cert_chain_t *cert_chain);
++
+ /*
+  * Root of Trust ASN.1 encoding functions
+  */
+diff --git a/keymaster/ta/keystore_ta.c b/keymaster/ta/keystore_ta.c
+index be58eb0..f4e6ed3 100644
+--- a/keymaster/ta/keystore_ta.c
++++ b/keymaster/ta/keystore_ta.c
+@@ -1616,7 +1616,7 @@ static keymaster_error_t TA_attestKey(TEE_Param params[TEE_NUM_PARAMS])
+ 	in += TA_deserialize_auth_set(in, in_end, &attest_params, false, &error);
+ 	if (error != KM_ERROR_OK)
+ 		goto exit;
+-	verified_boot_state = *in;
++	verified_boot_state = (in < in_end) ? *in : 0;
+ 
+ 	for (size_t i = 0; i < attest_params.length; i++) {
+ 		switch (attest_params.params[i].tag) {
+@@ -1770,6 +1770,126 @@ out:
+ 	return error;
+ }
+ 
++static keymaster_error_t TA_selfSignCert(TEE_Param params[TEE_NUM_PARAMS])
++{
++	uint8_t *in = NULL;
++	uint8_t *in_end = NULL;
++	uint8_t *out = NULL;
++	uint8_t *out_end = NULL;
++	uint32_t out_size = 0;
++	keymaster_key_blob_t key_to_attest = EMPTY_KEY_BLOB;
++	keymaster_key_param_set_t attest_params = EMPTY_PARAM_SET;
++	keymaster_cert_chain_t cert_chain = EMPTY_CERT_CHAIN;
++	keymaster_error_t error = KM_ERROR_OK;
++	TEE_Result res = TEE_SUCCESS;
++	keymaster_blob_t *app_id = NULL;
++	keymaster_blob_t *app_data = NULL;
++	bool exportable = false;
++
++	keymaster_key_param_set_t params_t = EMPTY_PARAM_SET;
++	TEE_ObjectHandle attestedKey = TEE_HANDLE_NULL;
++	uint8_t *key_material = NULL;
++	uint32_t key_size = 0;
++	uint32_t key_type = 0;
++
++	keymaster_key_characteristics_t key_chr = EMPTY_CHARACTS;
++	uint32_t key_chr_size = 0;
++	bool oob = false;
++
++	in = (uint8_t *)params[0].memref.buffer;
++	in_end = in + params[0].memref.size;
++	out = (uint8_t *)params[1].memref.buffer;
++	out_size = params[1].memref.size;
++	out_end = out + out_size;
++	out += sizeof(keymaster_error_t);
++
++	in += TA_deserialize_key_blob_akms(in, in_end, &key_to_attest, &error);
++	if (error != KM_ERROR_OK)
++		goto exit;
++
++	if (key_to_attest.key_material_size == 0) {
++		error = KM_ERROR_UNSUPPORTED_KEY_FORMAT;
++		goto exit;
++	}
++
++	key_material = TEE_Malloc(key_to_attest.key_material_size, TEE_MALLOC_FILL_ZERO);
++	if (!key_material) {
++		error = KM_ERROR_MEMORY_ALLOCATION_FAILED;
++		goto exit;
++	}
++
++	in += TA_deserialize_auth_set(in, in_end, &attest_params, false, &error);
++	if (error != KM_ERROR_OK)
++		goto exit;
++
++	for (size_t i = 0; i < attest_params.length; i++) {
++		if (attest_params.params[i].tag == KM_TAG_APPLICATION_ID)
++			app_id = &attest_params.params[i].key_param.blob;
++		else if (attest_params.params[i].tag == KM_TAG_APPLICATION_DATA)
++			app_data = &attest_params.params[i].key_param.blob;
++	}
++
++	error = TA_restore_key(key_material, &key_to_attest, &key_size, &key_type,
++			       &attestedKey, &params_t);
++	if (error != KM_ERROR_OK)
++		goto exit;
++
++	if (app_id != NULL && app_data != NULL) {
++		error = TA_check_permission(&params_t, *app_id, *app_data, &exportable);
++		if (error != KM_ERROR_OK)
++			goto exit;
++	}
++
++	if (key_type != TEE_TYPE_RSA_KEYPAIR && key_type != TEE_TYPE_ECDSA_KEYPAIR) {
++		error = KM_ERROR_INCOMPATIBLE_ALGORITHM;
++		goto exit;
++	}
++
++	error = TA_fill_characteristics(&key_chr, &params_t, &key_chr_size);
++	if (error != KM_ERROR_OK)
++		goto exit;
++
++	res = TA_gen_self_signed_cert(attestedKey, &key_chr, key_type, &cert_chain);
++	if (res != TEE_SUCCESS) {
++		EMSG("Failed to gen self-signed cert, res=%x", res);
++		error = KM_ERROR_UNKNOWN_ERROR;
++		goto exit;
++	}
++
++	if (TA_cert_chain_size(&cert_chain) > out_size) {
++		error = KM_ERROR_INSUFFICIENT_BUFFER_SPACE;
++		goto exit;
++	}
++
++exit:
++	if (error == KM_ERROR_OK) {
++		out += TA_serialize_cert_chain_akms(out, out_end, &cert_chain, &error,
++						    &oob);
++		if (oob) {
++			error = KM_ERROR_INSUFFICIENT_BUFFER_SPACE;
++			goto out;
++		}
++	}
++
++out:
++	params[1].memref.size = out - (uint8_t *)params[1].memref.buffer;
++
++	if (key_to_attest.key_material)
++		TEE_Free(key_to_attest.key_material);
++	if (attestedKey != TEE_HANDLE_NULL)
++		TEE_FreeTransientObject(attestedKey);
++	if (key_material)
++		TEE_Free(key_material);
++
++	TA_free_params(&attest_params);
++	TA_free_params(&key_chr.sw_enforced);
++	TA_free_params(&key_chr.hw_enforced);
++	TA_free_params(&params_t);
++	TA_free_cert_chain(&cert_chain);
++
++	return error;
++}
++
+ static keymaster_error_t TA_upgradeKey(TEE_Param params[TEE_NUM_PARAMS])
+ {
+ 	uint8_t *in = NULL;
+@@ -2580,6 +2700,10 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx __unused, uint32_t cmd_id,
+ 		DMSG("KM_SET_ADDITIONAL_ATTESTATION_INFO");
+ 		error = TA_setAdditionalAttestationInfo(params);
+ 		break;
++	case KM_SELF_SIGN_CERT:
++		DMSG("KM_SELF_SIGN_CERT");
++		error = TA_selfSignCert(params);
++		break;
+ 	case KM_GET_ROOT_OF_TRUST:
+ 		DMSG("KM_GET_ROOT_OF_TRUST");
+ 		error = TA_getRootOfTrust(params);
+@@ -2596,7 +2720,6 @@ TEE_Result TA_InvokeCommandEntryPoint(void *sess_ctx __unused, uint32_t cmd_id,
+ 		error = TA_AppendAttestationCertKey(params);
+ 		break;
+ 	case KM_SET_BOOT_PARAMS:
+-	case KM_ATAP_GET_CA_REQUEST:
+ 	case KM_ATAP_SET_CA_RESPONSE_BEGIN:
+ 	case KM_ATAP_SET_CA_RESPONSE_UPDATE:
+ 	case KM_ATAP_SET_CA_RESPONSE_FINISH:
+diff --git a/keymaster/ta/mbedtls_proxy.c b/keymaster/ta/mbedtls_proxy.c
+index 146563a..660799c 100644
+--- a/keymaster/ta/mbedtls_proxy.c
++++ b/keymaster/ta/mbedtls_proxy.c
+@@ -1098,7 +1098,8 @@ static TEE_Result mbedTLS_attest_key_cert(mbedtls_pk_context *issuer_key,
+ 					  mbedtls_pk_context *subject_key,
+ 					  unsigned int key_usage,
+ 					  keymaster_blob_t *attest_cert,
+-					  keymaster_blob_t *attest_ext, char *cert_issuer)
++					  keymaster_blob_t *attest_ext,
++					  const char *cert_issuer)
+ {
+ 	unsigned char buf[CERT_ROOT_MAX_SIZE];
+ 	unsigned char dfl_not_before[TIME_STRLEN] = { 0 };
+@@ -1196,14 +1197,17 @@ static TEE_Result mbedTLS_attest_key_cert(mbedtls_pk_context *issuer_key,
+ 		goto out;
+ 	}
+ 
+-	/* add attestation OID */
+-	ret = mbedtls_x509write_crt_set_extension(&crt, attestation_oid,
+-						  MBEDTLS_OID_SIZE(MBEDTLS_OID_ATTESTATION),
+-						  0, attest_ext->data, attest_ext->data_length);
+-	if (ret) {
+-		EMSG("mbedtls_x509write_crt_set_key_usage: failed: -%#x", -ret);
+-		res = TEE_ERROR_BAD_FORMAT;
+-		goto out;
++	/* add attestation OID when extension is provided */
++	if (attest_ext != NULL && attest_ext->data != NULL &&
++	    attest_ext->data_length > 0) {
++		ret = mbedtls_x509write_crt_set_extension(&crt, attestation_oid,
++							  MBEDTLS_OID_SIZE(MBEDTLS_OID_ATTESTATION),
++							  0, attest_ext->data, attest_ext->data_length);
++		if (ret) {
++			EMSG("mbedtls_x509write_crt_set_extension: failed: -%#x", -ret);
++			res = TEE_ERROR_BAD_FORMAT;
++			goto out;
++		}
+ 	}
+ 	/*
+ 	 * from https://tls.mbed.org/api/x509__crt_8h.html:
+@@ -2416,3 +2420,57 @@ error_1:
+ 
+ 	return res;
+ }
++
++TEE_Result TA_gen_self_signed_cert(TEE_ObjectHandle attestedKey,
++				   keymaster_key_characteristics_t *key_chr,
++				   uint32_t key_type,
++				   keymaster_cert_chain_t *cert_chain)
++{
++	TEE_Result res = TEE_SUCCESS;
++	mbedtls_pk_context key_ctx = { NULL, NULL };
++	keymaster_algorithm_t alg;
++	unsigned int key_usage = 0;
++
++	if (key_type == TEE_TYPE_RSA_KEYPAIR) {
++		alg = KM_ALGORITHM_RSA;
++	} else if (key_type == TEE_TYPE_ECDSA_KEYPAIR) {
++		alg = KM_ALGORITHM_EC;
++	} else {
++		return TEE_ERROR_BAD_PARAMETERS;
++	}
++
++	cert_chain->entry_count = 1;
++	cert_chain->entries = TEE_Malloc(sizeof(keymaster_blob_t), TEE_MALLOC_FILL_ZERO);
++	if (!cert_chain->entries) {
++		cert_chain->entry_count = 0;
++		return TEE_ERROR_OUT_OF_MEMORY;
++	}
++
++	cert_chain->entries[0].data_length = ATTEST_CERT_BUFFER_SIZE;
++	cert_chain->entries[0].data = TEE_Malloc(ATTEST_CERT_BUFFER_SIZE,
++						 TEE_MALLOC_FILL_ZERO);
++	if (!cert_chain->entries[0].data) {
++		res = TEE_ERROR_OUT_OF_MEMORY;
++		goto out;
++	}
++
++	key_usage = add_key_usage(&key_chr->hw_enforced);
++
++	res = (alg == KM_ALGORITHM_RSA) ? mbedTLS_import_rsa_pk(&key_ctx, attestedKey) :
++					  mbedTLS_import_ecc_pk(&key_ctx, attestedKey);
++	if (res != TEE_SUCCESS) {
++		EMSG("mbedTLS_import_pk for self-sign alg %d failed: %#x", alg, res);
++		goto out;
++	}
++
++	res = mbedTLS_attest_key_cert(&key_ctx, &key_ctx, key_usage,
++				      &cert_chain->entries[0], NULL,
++				      cert_attest_key_subject);
++	if (res != TEE_SUCCESS) {
++		EMSG("mbedTLS_attest_key_cert self-sign failed: %#x", res);
++	}
++
++out:
++	mbedtls_pk_free(&key_ctx);
++	return res;
++}

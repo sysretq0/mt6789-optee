@@ -1,0 +1,6 @@
+# Common build flags for Advan X1 (MT6789) OP-TEE OS
+PLATFORM=mediatek-mt6789
+CFG_ARM64_core=y
+CFG_USER_TA_TARGETS=ta_arm64
+CFG_TEE_CORE_LOG_LEVEL=2
+CFG_TEE_TA_LOG_LEVEL=2

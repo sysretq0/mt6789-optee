@@ -1,0 +1,9 @@
+build/
+upstream/
+private/
+stock/
+opteed_mt6789/*.o
+opteed_mt6789/*.elf
+opteed_mt6789/*.bin
+*.pyc
+__pycache__/

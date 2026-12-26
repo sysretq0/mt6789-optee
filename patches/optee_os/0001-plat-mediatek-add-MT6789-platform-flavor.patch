@@ -1,0 +1,88 @@
+From 35e30dc24494d6ffa30884a4d8e294b426580abf Mon Sep 17 00:00:00 2001
+From: sysretq0 <sysretq0@proton.me>
+Date: Sat, 26 Dec 2026 15:21:31 +0000
+Subject: [PATCH 1/2] plat-mediatek: add MT6789 platform flavor
+
+Add the MT6789 (Advan X1) platform flavor to plat-mediatek:
+- 8 cores, CFG_CORE_CLUSTER_SHIFT = 3
+- GICv3 at 0x0c000000 (GICD at +0x0, GICR at +0x40000)
+- 8 GiB DRAM at 0x40000000
+- 32 MiB TZDRAM at 0x70000000 and 2 MiB shared memory at 0x7f600000
+- UART0 console at 0x11002000 with a 26 MHz input clock
+
+The default 1 GiB CFG_DRAM_SIZE is made conditional on the flavor so
+mt6789 can select its own size without changing other MediaTek boards.
+
+Signed-off-by: sysretq0 <sysretq0@proton.me>
+---
+ core/arch/arm/plat-mediatek/conf.mk           | 22 +++++++++++++++++++
+ core/arch/arm/plat-mediatek/platform_config.h | 16 ++++++++++++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/core/arch/arm/plat-mediatek/conf.mk b/core/arch/arm/plat-mediatek/conf.mk
+index 0ccbadb..95dcebb 100644
+--- a/core/arch/arm/plat-mediatek/conf.mk
++++ b/core/arch/arm/plat-mediatek/conf.mk
+@@ -12,7 +12,9 @@ $(call force,CFG_WITH_ARM_TRUSTED_FW,y)
+ CFG_DRAM_BASE ?= 0x40000000
+ 
+ # default DRAM size 1 GiB
++ifneq ($(PLATFORM_FLAVOR),mt6789)
+ CFG_DRAM_SIZE ?= 0x40000000
++endif
+ 
+ # When need to create a virtual memory pool for mapping other
+ # physical address, enable the config to increase MAX_XLAT_TABLES.
+@@ -150,5 +152,25 @@ CFG_SHMEM_START ?= ($(CFG_TZDRAM_START) + $(CFG_TZDRAM_SIZE))
+ CFG_SHMEM_SIZE ?= 0x00200000
+ endif
+ 
++ifeq ($(PLATFORM_FLAVOR),mt6789)
++$(call force,CFG_TEE_CORE_NB_CORE,8)
++$(call force,CFG_CORE_CLUSTER_SHIFT,3)
++$(call force,CFG_ARM_GICV3,y)
++$(call force,CFG_GIC,y)
++$(call force,CFG_CORE_ARM64_PA_BITS,36)
++$(call force,CFG_8250_UART_FLUSH_TIMEOUT,y)
++CFG_DRAM_BASE ?= 0x40000000
++CFG_DRAM_SIZE ?= 0x200000000
++CFG_TZDRAM_START ?= 0x70000000
++CFG_TZDRAM_SIZE ?= 0x02000000
++CFG_SHMEM_START ?= 0x7F600000
++CFG_SHMEM_SIZE ?= 0x00200000
++CFG_CORE_DYN_SHM ?= y
++CFG_RPMB_FS ?= n
++CFG_REE_FS ?= y
++CFG_CORE_ASLR ?= n
++CFG_WITH_SOFTWARE_PRNG ?= y
++endif
++
+ # Secure-world SiP HUK service; requires matching hardware-backed BL31.
+ CFG_MTK_HUK_SIP ?= n
+diff --git a/core/arch/arm/plat-mediatek/platform_config.h b/core/arch/arm/plat-mediatek/platform_config.h
+index 153b3aa..a8feff7 100644
+--- a/core/arch/arm/plat-mediatek/platform_config.h
++++ b/core/arch/arm/plat-mediatek/platform_config.h
+@@ -175,6 +175,22 @@
+ #define CONSOLE_BAUDRATE	115200
+ #define CONSOLE_UART_CLK_IN_HZ	40000000
+ 
++#elif defined(PLATFORM_FLAVOR_mt6789)
++
++#define GIC_BASE		0x0C000000
++#define GICC_OFFSET		0x400000
++#define GICD_OFFSET		0x0
++#define GICR_OFFSET		0x40000
++
++#define UART0_BASE		0x11002000
++#define UART1_BASE		0x11003000
++#define UART2_BASE		0x11004000
++#define UART3_BASE		0x11005000
++
++#define CONSOLE_UART_BASE	UART0_BASE
++#define CONSOLE_BAUDRATE	115200
++#define CONSOLE_UART_CLK_IN_HZ	26000000
++
+ #else
+ #error "Unknown platform flavor"
+ #endif

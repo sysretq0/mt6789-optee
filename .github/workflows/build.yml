@@ -1,0 +1,51 @@
+name: Build MT6789 OP-TEE & TAs
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      track_latest:
+        description: "Track latest upstream optee_os/optee_keymint branch tips (true) or pinned base commits (false)"
+        required: true
+        type: boolean
+        default: false
+
+jobs:
+  build-optee:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mt6789-optee
+        uses: actions/checkout@v4
+
+      - name: Install toolchain and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            python3 python3-cryptography python3-pyelftools \
+            openssl git make unzip
+
+      - name: Verify patches (clean apply on pinned upstream)
+        env:
+          TRACK_LATEST: ${{ inputs.track_latest == true && '1' || '0' }}
+        run: ./scripts/verify_patches.sh
+
+      - name: Build OP-TEE OS, opteed_mt6789 and public TAs
+        env:
+          TRACK_LATEST: ${{ inputs.track_latest == true && '1' || '0' }}
+          ENABLE_KEYBOX: "0"
+        run: ./scripts/build.sh
+
+      - name: Upload built OP-TEE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt6789-optee-artifacts
+          path: |
+            build/optee_os_out/core/tee-pager_v2.bin
+            build/opteed_mt6789/opteed_mt6789.bin
+            build/ta/*.ta
+            build/sha256sums.txt
+          retention-days: 30
